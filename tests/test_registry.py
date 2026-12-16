@@ -35,6 +35,8 @@ async def test_upgrade_moves_bindings_into_rows_and_removes_only_companion_regis
         )
     by_id = {entry.entry_id: entry for entry in entries.values()}
     hass.config_entries = ConfigEntries(hass, {})
+    # Newer entity registries wait for the public config-entry initialization step.
+    await hass.config_entries.async_initialize()
     for config_entry in by_id.values():
         hass.config_entries._entries[config_entry.entry_id] = config_entry
     devices = dr.DeviceRegistry(hass)

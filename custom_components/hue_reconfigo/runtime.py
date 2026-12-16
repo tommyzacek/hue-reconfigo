@@ -52,6 +52,7 @@ from .percentage import PercentageRamp
 _LOGGER = logging.getLogger(__name__)
 QUIET_EPSILON = 0.001
 RAMP_INITIAL_TRANSITION = 0.8
+HOLD_POLL_INTERVAL = 0.1
 RAMP_MIN_TRANSITION = 0.2
 RAMP_MAX_TRANSITION = 1.0
 RAMP_DUPLICATE_REPEAT_WINDOW = 0.15
@@ -115,20 +116,23 @@ class Runtime:
         self.button_locks: dict[str, asyncio.Lock] = {}
         self.button_task: asyncio.Task | None = None
         self.action_tasks: set[asyncio.Task] = set()
+        self.button_actions_pending: dict[str, set[asyncio.Task]] = {}
+        self.button_hold_starts: dict[tuple[str, int], asyncio.Task] = {}
         self.button_map: dict[str, tuple[str, int]] = {}
         self.button_poll_task: asyncio.Task | None = None
         self.button_wake = asyncio.Event()
         self.button_active_until = 0.0
         self.button_poll_count = self.button_error_count = 0
         self.button_baselined = False
-        # REST can advance complete adjacent transitions. A gap blocks it until SSE catches up.
+        # A latest-state REST snapshot cannot count missed transitions in a multi-click.
         self.button_snapshots: dict[tuple[str, int], tuple[float, str, float, float]] = {}
+        self.button_observations: dict[tuple[str, int], tuple[float, str, float]] = {}
         self.button_gaps: dict[tuple[str, int], float] = {}
-        self.button_quiet_releases: dict[tuple[str, int], float] = {}
+        self.button_hold_reports: dict[tuple[str, int], tuple[float, bool]] = {}
         self.button_ramp_timestamps: dict[tuple[str, int], float] = {}
         self.button_ramp_states: dict[tuple[str, int], dict[str, Any]] = {}
         self.gestures = Gestures(
-            self.actions, self.emit_button, self.button_ready, self.button_hold_event
+            self.actions, self.emit_button, self.button_ready, self.button_protocol_hold_event
         )
 
     def create_task(self, coro) -> asyncio.Task:
@@ -279,9 +283,16 @@ class Runtime:
 
     async def gate_changed(self):
         await self.motion.gate_changed()
-        for resource, index in list(self.button_ramp_timestamps):
+        for resource, index in set(self.button_ramp_timestamps) | set(self.button_hold_starts):
             if not self.control_allowed(resource):
-                self.button_hold_event(resource, index, "release", time.monotonic())
+                key = resource, index
+                if key in self.button_hold_reports:
+                    self.button_hold_reports[key] = (self.button_hold_reports[key][0], False)
+                pending = self.button_hold_starts.pop(key, None)
+                if pending:
+                    pending.cancel()
+                if key in self.button_ramp_timestamps:
+                    self.button_hold_event(resource, index, "release", time.monotonic())
         for key in list(self.percentage.ramps):
             if not self.control_allowed(key[0]):
                 self.percentage.stop(key)
@@ -326,6 +337,57 @@ class Runtime:
         if "long" in actions:
             actions["long_mode"] = button_long_mode(binding, index)[0]
         return actions
+
+    def button_protocol_hold_event(
+        self, resource_id: str, index: int, event: str, updated: float
+    ) -> None:
+        """Deduplicate Bridge hold reports independently of ordered click recognition.
+
+        SSE starts/repeats the hold in gesture order. REST can stop it immediately
+        without skipping any queued short-click reports or the next physical hold.
+        Keep the watermark after release so delayed SSE cannot restart the ramp.
+        Forced safety stops use button_hold_event directly with their own clock.
+        """
+        key = resource_id, index
+        previous, active = self.button_hold_reports.get(key, (float("-inf"), False))
+        if updated <= previous or (event == "repeat" and not active):
+            return
+        if event == "release":
+            self.button_hold_reports[key] = (updated, False)
+            pending = self.button_hold_starts.pop(key, None)
+            if pending:
+                pending.cancel()
+            if active and pending is None:
+                self.button_hold_event(resource_id, index, event, updated)
+        elif event in ("start", "repeat"):
+            if not self.control_allowed(resource_id):
+                self.button_hold_reports[key] = (updated, False)
+                return
+            self.button_hold_reports[key] = (updated, True)
+            if event == "start" and (pending := self.button_actions_pending.get(resource_id)):
+                task = self.create_task(
+                    self._begin_button_hold_after_actions(key, updated, tuple(pending))
+                )
+                self.button_hold_starts[key] = task
+                self.action_tasks.add(task)
+                task.add_done_callback(self.action_tasks.discard)
+            elif key not in self.button_hold_starts:
+                self.button_hold_event(resource_id, index, event, updated)
+
+    async def _begin_button_hold_after_actions(self, key, updated, pending) -> None:
+        """Let an earlier click finish before its following hold can start a ramp."""
+        current = asyncio.current_task()
+        try:
+            # Cancelling a no-longer-held start must not cancel the user's click.
+            await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
+            if self.button_hold_starts.get(key) is not current:
+                return
+            self.button_hold_starts.pop(key, None)
+            if self.button_hold_reports.get(key, (0, False))[1] and self.control_allowed(key[0]):
+                self.button_hold_event(*key, "start", updated)
+        finally:
+            if self.button_hold_starts.get(key) is current:
+                self.button_hold_starts.pop(key, None)
 
     def button_hold_event(self, resource_id: str, index: int, event: str, updated: float) -> None:
         """Run or stop the light ramp only for a configured long-dimming button."""
@@ -400,6 +462,9 @@ class Runtime:
                 task = self.create_task(self._cancel_and_stop_native(state["resources"]))
             else:
                 task = self.create_task(self.dimmer.stop_button_ramp(lights))
+            pending = self.button_actions_pending.setdefault(resource_id, set())
+            pending.add(task)
+            task.add_done_callback(pending.discard)
             self.action_tasks.add(task)
             task.add_done_callback(self.action_tasks.discard)
             return
@@ -623,6 +688,9 @@ class Runtime:
         if not binding.get("enabled") or not button_actions(binding, index).get(action):
             return
         task = self.create_task(self.button(resource_id, binding, index, action))
+        pending = self.button_actions_pending.setdefault(resource_id, set())
+        pending.add(task)
+        task.add_done_callback(pending.discard)
         self.action_tasks.add(task)
         task.add_done_callback(self.action_tasks.discard)
 
@@ -663,6 +731,17 @@ class Runtime:
         snapshot = self.button_snapshots.get(key)
         return snapshot is None or snapshot[0] <= self.gestures.latest.get(key, float("-inf"))
 
+    def observe_button_report(self, key, updated, event, now):
+        """Share the first local receipt of a report across SSE and REST."""
+        previous = self.button_observations.get(key)
+        if previous is not None:
+            if previous[:2] == (updated, event):
+                return previous[2]
+            if updated <= previous[0]:
+                return now
+        self.button_observations[key] = (updated, event, now)
+        return now
+
     def confirm_buttons(self) -> None:
         for key, state in list(self.gestures.pending.items()):
             snapshot = self.button_snapshots.get(key)
@@ -680,18 +759,29 @@ class Runtime:
     def button_poll_delay(self, interval: float, started: float) -> float:
         """Align a fresh query with the earliest pending quiet-time deadline."""
         now = time.monotonic()
+        # A held button needs a prompt release check, only for the duration of
+        # that hold. Normal and error-backoff polling retain their own intervals.
+        if self.button_ramp_timestamps or self.button_hold_starts:
+            interval = min(interval, HOLD_POLL_INTERVAL)
         delay = max(0, interval - (now - started))
         deadlines = []
         for key, state in self.gestures.pending.items():
-            snapshot = self.button_snapshots.get(key)
+            observed = self.button_observations.get(key)
             if (
-                snapshot is not None
+                observed is not None
                 and not state.pressed
                 and state.count
-                and snapshot[0] == state.released
-                and snapshot[1] == "short_release"
+                and observed[0] == state.released
+                and observed[1] == "short_release"
             ):
-                deadlines.append(snapshot[2] + CLICK_WINDOW + QUIET_EPSILON)
+                deadline = observed[2] + CLICK_WINDOW + QUIET_EPSILON
+                snapshot = self.button_snapshots.get(key)
+                if deadline > now or (
+                    snapshot is not None
+                    and snapshot[:2] == observed[:2]
+                    and snapshot[3] < observed[2] + CLICK_WINDOW
+                ):
+                    deadlines.append(deadline)
         if deadlines:
             delay = min(delay, max(0, min(deadlines) - now))
         return delay
@@ -711,12 +801,19 @@ class Runtime:
             previous = self.button_snapshots.get(key)
             if previous and updated < previous[0]:
                 continue
-            first_seen = previous[2] if previous and previous[:2] == report else now
-            if self.button_quiet_releases.get(key) == updated and event == "short_release":
-                first_seen = min(first_seen, checked - CLICK_WINDOW - QUIET_EPSILON)
+            first_seen = self.observe_button_report(key, updated, event, now)
             self.button_snapshots[key] = (updated, event, first_seen, checked)
             if not baseline and (previous is None or updated > previous[0]):
                 self.wake_buttons()
+                actions = self.actions(*key)
+                if actions.get("double") or actions.get("triple"):
+                    # These snapshots can be the second release with the first
+                    # release and next press omitted. Only the ordered stream
+                    # may advance the durable gesture timestamp/count.
+                    if actions.get("long_mode") == "dimming":
+                        if event == "long_release":
+                            self.button_protocol_hold_event(*key, "release", updated)
+                    continue
                 if key in self.button_gaps:
                     self.button_gaps[key] = max(self.button_gaps[key], updated)
                 elif updated <= self.gestures.latest.get(key, float("-inf")):
@@ -737,7 +834,15 @@ class Runtime:
                         "repeat",
                         "long_release",
                     )
-                    accepted = event in accepted_events and self.gestures.feed(*key, event, updated)
+                    pending = self.gestures.pending.get(key)
+                    # A REST snapshot can skip a release which SSE will still
+                    # deliver. Only the ordered stream may recover that press.
+                    if event == "initial_press" and pending is not None and pending.pressed:
+                        accepted = False
+                    else:
+                        accepted = event in accepted_events and self.gestures.feed(
+                            *key, event, updated
+                        )
                     if not accepted:
                         self.button_gaps[key] = updated
         if not baseline:
@@ -773,12 +878,28 @@ class Runtime:
                 self.button_error_count += 1
                 failures += 1
                 self.button_snapshots.clear()
+                self.button_observations.clear()
                 self.button_gaps.clear()
                 self.button_baselined = False
                 if failures == 1:
                     _LOGGER.warning("Hue button polling unavailable; backing off")
                 delay = max(err.retry_after, min(30, 2 ** min(failures - 1, 5)))
-            await asyncio.sleep(delay)
+            if failures:
+                # Button events must not bypass Bridge error backoff.
+                await asyncio.sleep(delay)
+                continue
+            while not self.closed:
+                # SSE can supply the missing release while a normal polling
+                # interval is running. Recompute its quiet-time deadline, but
+                # do not turn every wake-up into another Bridge request.
+                self.button_wake.clear()
+                if delay <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self.button_wake.wait(), timeout=delay)
+                except TimeoutError:
+                    break
+                delay = self.button_poll_delay(interval, started)
 
     def consume_buttons(self, envelopes: list[dict]) -> None:
         reports = []
@@ -788,13 +909,6 @@ class Runtime:
             items = envelope.get("data", [])
             if not isinstance(items, list):
                 continue
-            created = None
-            try:
-                created_at = datetime.fromisoformat(envelope["creationtime"])
-                if created_at.tzinfo is not None:
-                    created = created_at.timestamp()
-            except KeyError, TypeError, ValueError:
-                pass
             for item in items:
                 if not isinstance(item, dict) or item.get("type") != "button":
                     continue
@@ -802,21 +916,14 @@ class Runtime:
                 report = self.button_report(item)
                 if mapped and report:
                     updated, event = report
-                    reports.append((updated, mapped, event, created))
+                    reports.append((updated, mapped, event))
         # Process the entire frame before any expiry callback can run.
-        for updated, (resource_id, index), event, created in sorted(reports):
+        for updated, (resource_id, index), event in sorted(reports):
             key = resource_id, index
+            self.observe_button_report(key, updated, event, time.monotonic())
             if self.actions(resource_id, index):
                 self.wake_buttons()
             self.gestures.feed(resource_id, index, event, updated)
-            if event == "initial_press":
-                self.button_quiet_releases.pop(key, None)
-            elif (
-                event == "short_release"
-                and created is not None
-                and created - updated >= CLICK_WINDOW
-            ):
-                self.button_quiet_releases[key] = updated
             gap = self.button_gaps.get(key)
             if gap is not None and self.gestures.latest.get(key, float("-inf")) >= gap:
                 self.button_gaps.pop(key, None)
@@ -1156,6 +1263,10 @@ class Runtime:
                 task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            self.button_hold_starts.clear()
+            self.button_actions_pending.clear()
+            self.button_hold_reports.clear()
+            self.button_observations.clear()
             await self.dimmer.close()
             await self.percentage.close()
             self._close_complete = True
