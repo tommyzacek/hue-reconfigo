@@ -65,9 +65,16 @@ class Gestures:
         state = self.pending.get(key)
         if state is None and event != "initial_press":
             return False
+        if state is not None and event == "initial_press" and state.pressed:
+            # A newer physical press proves the old release was missed. Drop
+            # the incomplete sequence rather than counting it as another click.
+            if state.timer:
+                state.timer.cancel()
+            self.pending.pop(key, None)
+            if state.held and actions.get("long_mode") == "dimming":
+                self.hold_event(*key, "release", updated)
+            state = None
         if state is not None:
-            if event == "initial_press" and state.pressed:
-                return False
             if event == "short_release" and (not state.pressed or state.held):
                 return False
             if event == "long_press" and (not state.pressed or state.held):

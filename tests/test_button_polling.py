@@ -72,6 +72,7 @@ async def test_confirmed_quiet_time_removes_delivery_grace(runtime_clock):
     sse(runtime, "initial_press", 1)
     clock[0] = 0.1
     runtime.consume_button_snapshots([button("short_release", 1.08)])
+    sse(runtime, "short_release", 1.08)
     clock[0] = 0.5
     runtime.consume_button_snapshots([button("short_release", 1.08)])
     assert emitted == [("dial-a", 1, "short", 0.5)]
@@ -81,13 +82,16 @@ async def test_confirmed_quiet_time_removes_delivery_grace(runtime_clock):
     assert not runtime.gestures.pending
 
 
-async def test_delayed_sse_uses_bridge_creation_time_after_rest_confirmation(runtime_clock):
+async def test_creation_time_cannot_replace_observed_quiet_time(runtime_clock):
     runtime, clock, emitted = runtime_clock
     delayed_sse(runtime, "initial_press", 1, 2)
     delayed_sse(runtime, "short_release", 1.08, 2)
     clock[0] = 0.05
     runtime.consume_button_snapshots([button("short_release", 1.08)])
-    assert emitted == [("dial-a", 1, "short", 0.05)]
+    assert not emitted
+    clock[0] = 0.5
+    runtime.consume_button_snapshots([button("short_release", 1.08)])
+    assert emitted == [("dial-a", 1, "short", 0.5)]
 
 
 async def test_newer_rest_report_holds_expiry_until_sse_catches_up(runtime_clock):
@@ -115,7 +119,7 @@ async def test_rest_gap_blocks_later_release_until_sse_fills_it(runtime_clock):
     clock[0] = 0.7
     runtime.consume_button_snapshots([button("short_release", 1.3)])
     assert not emitted
-    assert runtime.button_gaps == {("dial-a", 1): 1.3}
+    assert not runtime.button_ready(("dial-a", 1), runtime.gestures.pending[("dial-a", 1)])
     sse(runtime, "short_release", 1.1)
     sse(runtime, "initial_press", 1.2)
     sse(runtime, "short_release", 1.3)
@@ -123,7 +127,7 @@ async def test_rest_gap_blocks_later_release_until_sse_fills_it(runtime_clock):
     assert [row[2] for row in emitted] == ["double"]
 
 
-async def test_rest_can_complete_full_triple_before_sse_batch(runtime_clock):
+async def test_triple_is_confirmed_only_after_ordered_sse_batch(runtime_clock):
     runtime, clock, emitted = runtime_clock
     for event, updated, observed in [
         ("initial_press", 1, 0.0),
@@ -135,8 +139,25 @@ async def test_rest_can_complete_full_triple_before_sse_batch(runtime_clock):
     ]:
         clock[0] = observed
         runtime.consume_button_snapshots([button(event, updated)])
+    assert not emitted
+    clock[0] = 0.6
+    runtime.consume_buttons(
+        [
+            {
+                "type": "update",
+                "data": [
+                    button("initial_press", 1),
+                    button("short_release", 1.08),
+                    button("initial_press", 1.2),
+                    button("short_release", 1.28),
+                    button("initial_press", 1.4),
+                    button("short_release", 1.48),
+                ],
+            }
+        ]
+    )
     assert [row[2] for row in emitted] == ["triple"]
-    assert emitted[0][3] == 0.5
+    assert emitted[0][3] == 0.6
 
 
 async def test_repeated_snapshot_is_not_a_second_click(runtime_clock):
@@ -157,6 +178,7 @@ async def test_rest_duplicate_after_sse_does_not_open_gap(runtime_clock):
     assert not runtime.button_gaps
     clock[0] = 0.1
     runtime.consume_button_snapshots([button("short_release", 1.08)])
+    sse(runtime, "short_release", 1.08)
     clock[0] = 0.5
     runtime.consume_button_snapshots([button("short_release", 1.08)])
     assert [row[2] for row in emitted] == ["short"]
@@ -170,6 +192,9 @@ async def test_orphan_release_does_not_keep_active_polling_awake(runtime_clock):
 
 async def test_rest_orphan_release_recovers_one_click(runtime_clock):
     runtime, clock, emitted = runtime_clock
+    actions = runtime.entry.subentries["dial-a"].data["button_1"]
+    actions.pop("double")
+    actions.pop("triple")
     clock[0] = 0.1
     runtime.consume_button_snapshots([button("short_release", 1.08)])
     clock[0] = 0.46
@@ -180,6 +205,9 @@ async def test_rest_orphan_release_recovers_one_click(runtime_clock):
 
 async def test_rest_long_press_emits_without_waiting_for_sse(runtime_clock):
     runtime, clock, emitted = runtime_clock
+    actions = runtime.entry.subentries["dial-a"].data["button_1"]
+    actions.pop("double")
+    actions.pop("triple")
     for event, updated, observed in [
         ("initial_press", 1.0, 0.0),
         ("long_press", 1.8, 0.8),
@@ -193,7 +221,7 @@ async def test_rest_long_press_emits_without_waiting_for_sse(runtime_clock):
     assert not runtime.gestures.pending
 
 
-async def test_rest_repeats_advance_long_dimming_on_bridge_cadence(runtime_clock):
+async def test_ordered_repeats_advance_long_dimming_on_bridge_cadence(runtime_clock):
     runtime, clock, _ = runtime_clock
     runtime.entry.subentries["dial-a"].data["button_1"].update(long_mode="dimming")
     runtime.hue_dimming_resources = lambda lights: ()
@@ -203,6 +231,8 @@ async def test_rest_repeats_advance_long_dimming_on_bridge_cadence(runtime_clock
         (lights, direction, transition, step)
     )
     sse(runtime, "initial_press", 1.0)
+    clock[0] = 0.8
+    sse(runtime, "long_press", 1.8)
     for event, updated, observed in [
         ("long_press", 1.8, 0.8),
         ("repeat", 1.81, 0.81),  # Hue's immediate confirmation repeat is ignored.
@@ -210,6 +240,9 @@ async def test_rest_repeats_advance_long_dimming_on_bridge_cadence(runtime_clock
     ]:
         clock[0] = observed
         runtime.consume_button_snapshots([button(event, updated)])
+    assert steps == [(("light.d",), "up", 0.8, 10.0)]
+    sse(runtime, "repeat", 1.81)
+    sse(runtime, "repeat", 2.61)
     assert steps == [
         (("light.d",), "up", 0.8, 10.0),
         (("light.d",), "up", pytest.approx(0.92), 10.0),
@@ -241,6 +274,9 @@ async def test_native_hue_ramp_uses_actual_level_and_downward_threshold(runtime_
 
 async def test_orphan_rest_long_press_opens_gap(runtime_clock):
     runtime, clock, emitted = runtime_clock
+    actions = runtime.entry.subentries["dial-a"].data["button_1"]
+    actions.pop("double")
+    actions.pop("triple")
     clock[0] = 0.8
     runtime.consume_button_snapshots([button("long_press", 1.8)])
     assert not emitted
@@ -369,6 +405,35 @@ async def test_next_query_starts_at_quiet_time_deadline(runtime_clock):
     sse(runtime, "initial_press", 1)
     clock[0] = 0.1
     runtime.consume_button_snapshots([button("short_release", 1.08)])
+    sse(runtime, "short_release", 1.08)
     clock[0] = 0.44
     delay = runtime.button_poll_delay(0.1, started=0.4)
     assert delay == pytest.approx(0.011)
+
+
+@pytest.mark.parametrize("pending_start", [False, True])
+async def test_release_checks_accelerate_only_while_a_hold_is_active(runtime_clock, pending_start):
+    runtime, clock, _ = runtime_clock
+    key = "dial-a", 1
+    clock[0] = 0.03
+    assert runtime.button_poll_delay(0.5, started=0) == pytest.approx(0.47)
+    if pending_start:
+        # A previous click may still be finishing; release must cancel this
+        # deferred hold without waiting for the normal half-second poll.
+        runtime.button_hold_starts[key] = Mock()
+    else:
+        runtime.button_ramp_timestamps[key] = 1.8
+    assert runtime.button_poll_delay(0.5, started=0) == pytest.approx(0.07)
+    runtime.button_hold_starts.clear()
+    runtime.button_ramp_timestamps.clear()
+    assert runtime.button_poll_delay(0.5, started=0) == pytest.approx(0.47)
+
+
+async def test_release_checks_preserve_an_already_faster_user_interval(runtime_clock):
+    runtime, clock, _ = runtime_clock
+    runtime.button_ramp_timestamps[("dial-a", 1)] = 1.8
+    clock[0] = 0.03
+    assert runtime.button_poll_delay(0.05, started=0) == pytest.approx(0.02)
+    # A slow request is sufficient spacing; no extra 100 ms sleep is added.
+    clock[0] = 0.15
+    assert runtime.button_poll_delay(0.5, started=0) == 0
